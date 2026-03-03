@@ -1,4 +1,4 @@
-"""Tests for the yt-dlp download service (mocked)."""
+"""Tests for the yt-dlp download service (subprocess-based)."""
 
 import asyncio
 import pytest
@@ -7,80 +7,142 @@ from unittest.mock import patch, MagicMock
 
 
 @pytest.mark.asyncio
-async def test_download_audio_returns_path():
-    """Test that download_audio calls yt-dlp and returns the downloaded file path."""
+async def test_download_audio_success(tmp_path):
+    """Test that download_audio calls yt-dlp subprocess and returns the downloaded file."""
     from dropcrate.services.download import download_audio
 
-    fake_filepath = "/tmp/test_work/Artist - Title.m4a"
-    fake_info = {
-        "id": "abc123",
-        "title": "Artist - Title",
-        "requested_downloads": [{"filepath": fake_filepath}],
-    }
+    # Create a fake downloaded file so _find_most_recent finds it
+    fake_file = tmp_path / "Artist - Title.m4a"
+    fake_file.write_bytes(b"\x00" * 1024)
 
-    mock_ydl = MagicMock()
-    mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-    mock_ydl.__exit__ = MagicMock(return_value=False)
-    mock_ydl.extract_info = MagicMock(return_value=fake_info)
+    mock_result = MagicMock()
+    mock_result.returncode = 0
+    mock_result.stdout = ""
+    mock_result.stderr = ""
 
-    with patch("dropcrate.services.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
-        result = await download_audio("https://www.youtube.com/watch?v=abc123", Path("/tmp/test_work"))
+    with patch("dropcrate.services.download.subprocess.run", return_value=mock_result):
+        result = await download_audio("https://www.youtube.com/watch?v=abc123", tmp_path)
 
-    assert result == Path(fake_filepath)
-    mock_ydl.extract_info.assert_called_once_with("https://www.youtube.com/watch?v=abc123", download=True)
+    assert result == fake_file
+    assert result.exists()
 
 
 @pytest.mark.asyncio
-async def test_download_audio_no_info_raises():
-    """Test that download_audio raises when yt-dlp returns None."""
+async def test_download_audio_no_file_raises(tmp_path):
+    """Test that download_audio raises when yt-dlp succeeds but no audio file found."""
     from dropcrate.services.download import download_audio
 
-    mock_ydl = MagicMock()
-    mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-    mock_ydl.__exit__ = MagicMock(return_value=False)
-    mock_ydl.extract_info = MagicMock(return_value=None)
+    mock_result = MagicMock()
+    mock_result.returncode = 0
+    mock_result.stdout = ""
+    mock_result.stderr = ""
 
-    with patch("dropcrate.services.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
-        with pytest.raises(RuntimeError, match="no info"):
-            await download_audio("https://www.youtube.com/watch?v=bad", Path("/tmp"))
+    # Also mock the retry attempt
+    mock_result_retry = MagicMock()
+    mock_result_retry.returncode = 0
+    mock_result_retry.stdout = ""
+    mock_result_retry.stderr = ""
+
+    with patch("dropcrate.services.download.subprocess.run", return_value=mock_result):
+        with pytest.raises(RuntimeError, match="no output file found"):
+            await download_audio("https://www.youtube.com/watch?v=bad", tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_download_audio_no_downloads_raises():
-    """Test that download_audio raises when no output files are produced."""
+async def test_download_audio_retry_on_failure(tmp_path):
+    """Test that download_audio retries with relaxed format on first failure."""
     from dropcrate.services.download import download_audio
 
-    fake_info = {"id": "abc", "title": "Test", "requested_downloads": []}
-    mock_ydl = MagicMock()
-    mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-    mock_ydl.__exit__ = MagicMock(return_value=False)
-    mock_ydl.extract_info = MagicMock(return_value=fake_info)
+    fake_file = tmp_path / "retry_file.m4a"
+    fake_file.write_bytes(b"\x00" * 1024)
 
-    with patch("dropcrate.services.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
-        with pytest.raises(RuntimeError, match="no output"):
-            await download_audio("https://www.youtube.com/watch?v=x", Path("/tmp"))
+    # First call fails, retry succeeds
+    fail_result = MagicMock()
+    fail_result.returncode = 1
+    fail_result.stdout = ""
+    fail_result.stderr = "ERROR: unable to download"
+
+    success_result = MagicMock()
+    success_result.returncode = 0
+    success_result.stdout = ""
+    success_result.stderr = ""
+
+    with patch("dropcrate.services.download.subprocess.run", side_effect=[fail_result, success_result]):
+        result = await download_audio("https://www.youtube.com/watch?v=retry", tmp_path)
+
+    assert result == fake_file
 
 
 @pytest.mark.asyncio
-async def test_download_uses_cookies_config():
-    """Test that download passes cookie config to yt-dlp."""
+async def test_download_audio_both_attempts_fail(tmp_path):
+    """Test that download_audio raises after both attempts fail."""
+    from dropcrate.services.download import download_audio
+
+    fail_result = MagicMock()
+    fail_result.returncode = 1
+    fail_result.stdout = ""
+    fail_result.stderr = "ERROR: completely failed"
+
+    with patch("dropcrate.services.download.subprocess.run", return_value=fail_result):
+        with pytest.raises(RuntimeError, match="completely failed"):
+            await download_audio("https://www.youtube.com/watch?v=fail", tmp_path)
+
+
+def test_find_most_recent(tmp_path):
+    """Test _find_most_recent picks the newest audio file."""
+    from dropcrate.services.download import _find_most_recent
+    import time
+
+    f1 = tmp_path / "old.m4a"
+    f1.write_bytes(b"\x00")
+    time.sleep(0.05)
+    f2 = tmp_path / "new.m4a"
+    f2.write_bytes(b"\x00")
+
+    result = _find_most_recent(tmp_path)
+    assert result == f2
+
+
+def test_find_most_recent_empty(tmp_path):
+    """Test _find_most_recent returns None for empty directory."""
+    from dropcrate.services.download import _find_most_recent
+
+    result = _find_most_recent(tmp_path)
+    assert result is None
+
+
+def test_find_most_recent_ignores_non_audio(tmp_path):
+    """Test _find_most_recent ignores non-audio files."""
+    from dropcrate.services.download import _find_most_recent
+
+    (tmp_path / "readme.txt").write_text("hello")
+    (tmp_path / "image.jpg").write_bytes(b"\xff")
+
+    result = _find_most_recent(tmp_path)
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_download_uses_cookies_config(tmp_path):
+    """Test that download passes cookie config to yt-dlp CLI."""
     from dropcrate.services.download import _sync_download
 
+    fake_file = tmp_path / "test.m4a"
+    fake_file.write_bytes(b"\x00" * 100)
+
+    mock_result = MagicMock()
+    mock_result.returncode = 0
+    mock_result.stdout = ""
+    mock_result.stderr = ""
+
     with patch("dropcrate.services.download.config") as mock_config:
-        mock_config.COOKIES_FROM_BROWSER = "chrome"
+        mock_config.get_cookies_file.return_value = "/tmp/cookies.txt"
+        mock_config.COOKIES_FROM_BROWSER = ""
         mock_config.COOKIES_FILE = ""
 
-        fake_info = {
-            "id": "test",
-            "title": "Test",
-            "requested_downloads": [{"filepath": "/tmp/test.m4a"}],
-        }
-        mock_ydl = MagicMock()
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl.extract_info = MagicMock(return_value=fake_info)
-
-        with patch("dropcrate.services.download.yt_dlp.YoutubeDL", return_value=mock_ydl) as mock_cls:
-            _sync_download("https://www.youtube.com/watch?v=test", Path("/tmp"))
-            opts = mock_cls.call_args[0][0]
-            assert opts["cookiesfrombrowser"] == ("chrome",)
+        with patch("dropcrate.services.download.subprocess.run", return_value=mock_result) as mock_run:
+            result = _sync_download("https://www.youtube.com/watch?v=test", tmp_path)
+            # Verify cookies flag was passed to yt-dlp
+            call_args = mock_run.call_args[0][0]
+            assert "--cookies" in call_args
+            assert "/tmp/cookies.txt" in call_args
