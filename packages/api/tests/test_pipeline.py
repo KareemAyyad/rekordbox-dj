@@ -144,9 +144,14 @@ async def test_pipeline_handles_error(manager, tmp_path):
                 await run_pipeline(job, req)
 
     event_types = [e["type"] for e in events]
-    assert "item-error" in event_types
-    error_event = next(e for e in events if e["type"] == "item-error")
-    assert "Network error" in error_event["error"]
+    # Pipeline now offers upload fallback when metadata extraction fails
+    assert "item-upload-needed" in event_types or "item-error" in event_types
+    if "item-error" in event_types:
+        error_event = next(e for e in events if e["type"] == "item-error")
+        assert "Network error" in error_event["error"]
+    elif "item-upload-needed" in event_types:
+        upload_event = next(e for e in events if e["type"] == "item-upload-needed")
+        assert "Network error" in upload_event["error"]
 
 
 @pytest.mark.asyncio
